@@ -1,0 +1,9 @@
+[project]
+name = "ragidx-cli"
+version = "0.1.0"
+description = "Keyword index over local notes with top-k lookup"
+requires-python = ">=3.10"
+authors = [{ name = "Evan Walker" }]
+
+[project.scripts]
+ragidx = "src.ragidx:main"
