@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
 import re
 import sqlite3
@@ -117,3 +119,109 @@ def stats(conn: sqlite3.Connection) -> dict[str, int]:
     docs = conn.execute("SELECT COUNT(*) AS n FROM documents").fetchone()["n"]
     terms = conn.execute("SELECT COUNT(DISTINCT term) AS n FROM terms").fetchone()["n"]
     return {"documents": int(docs), "terms": int(terms)}
+
+
+def search(conn: sqlite3.Connection, query: str, limit: int = 5) -> list[dict]:
+    """Score documents by (1 + log tf) * idf summed over the query terms."""
+    tokens = tokenize(query)
+    if not tokens:
+        return []
+    total = max(stats(conn)["documents"], 1)
+    scores: dict[int, float] = {}
+    meta: dict[int, tuple[str, str]] = {}
+    for token in tokens:
+        rows = conn.execute(
+            "SELECT t.doc_id, t.tf, d.path, d.title FROM terms t "
+            "JOIN documents d ON d.doc_id = t.doc_id WHERE t.term = ?",
+            (token,),
+        ).fetchall()
+        if not rows:
+            continue
+        idf = math.log(1 + total / len(rows))
+        for row in rows:
+            doc_id = int(row["doc_id"])
+            meta[doc_id] = (row["path"], row["title"])
+            scores[doc_id] = scores.get(doc_id, 0.0) + (1 + math.log(row["tf"])) * idf
+    ranked = sorted(scores.items(), key=lambda item: (-item[1], meta[item[0]][0]))
+    results = []
+    for doc_id, score in ranked[:limit]:
+        path, title = meta[doc_id]
+        results.append({"path": path, "title": title, "score": round(score, 4)})
+    return results
+
+
+def format_text(results: list[dict]) -> str:
+    if not results:
+        return "no matches"
+    return "\n".join(
+        f"{rank}. {item['path']}  {item['score']:.4f}  {item['title']}"
+        for rank, item in enumerate(results, start=1)
+    )
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    conn = connect(args.db)
+    try:
+        count = build(conn, args.root)
+        info = stats(conn)
+    finally:
+        conn.close()
+    print(f"indexed {count} documents into {args.db} ({info['terms']} terms)")
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    conn = connect(args.db)
+    try:
+        results = search(conn, args.query, limit=args.top)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(results, indent=2))
+    else:
+        print(format_text(results))
+    return 0 if results else 1
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    conn = connect(args.db)
+    try:
+        info = stats(conn)
+    finally:
+        conn.close()
+    print(json.dumps(info, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="ragidx", description="keyword index for local notes")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_build = sub.add_parser("build", help="rebuild the index from a notes directory")
+    p_build.add_argument("root", type=Path)
+    p_build.add_argument("--db", type=Path, default=Path("idx.db"))
+    p_build.set_defaults(func=cmd_build)
+
+    p_search = sub.add_parser("search", help="top-k lookup for a keyword query")
+    p_search.add_argument("query")
+    p_search.add_argument("--db", type=Path, default=Path("idx.db"))
+    p_search.add_argument("--top", type=int, default=5)
+    p_search.add_argument("--json", action="store_true")
+    p_search.set_defaults(func=cmd_search)
+
+    p_stats = sub.add_parser("stats", help="show index size")
+    p_stats.add_argument("--db", type=Path, default=Path("idx.db"))
+    p_stats.set_defaults(func=cmd_stats)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "top", 1) < 1:
+        parser.error("--top must be at least 1")
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
